@@ -116,7 +116,6 @@ jobs:
           pixi-version: v0.82.1
           manifest-path: freecad/pixi.toml
           cache: false
-          locked: true
           run-install: false
 
       - name: FreeCAD bauen (pixi / conda-forge, wie offizielles Weekly)

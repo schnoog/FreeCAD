@@ -1,0 +1,250 @@
+# Baut den FreeCAD Weekly-Snapshot als .deb für Linux Mint 22.x (Ubuntu 24.04 "noble" Basis).
+#
+# Vorgehen: Es wird exakt wie beim offiziellen Weekly gebaut (pixi/conda-forge, Qt6 + PySide6),
+# weil Ubuntu 24.04 / Mint 22 kein PySide6 paketiert. Das fertige, selbstständige Bundle wird nach
+# /opt/freecad-weekly installiert, mit Startern "freecad-weekly" und "freecadcmd-weekly" sowie
+# einem eigenen Menüeintrag. Es kollidiert daher nicht mit einem distributions-FreeCAD.
+
+name: Build FreeCAD Weekly .deb (Linux Mint 22)
+
+on:
+  schedule:
+    # Mittwochs; Upstream legt den Tag "weekly-YYYY.MM.DD" mittwochs 00:00 UTC an.
+    - cron: "0 6 * * 3"
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Quell-Repository (FreeCAD/FreeCAD = offizielle Weeklies, oder dein Fork)"
+        default: "FreeCAD/FreeCAD"
+        type: string
+      ref:
+        description: "Tag/Branch/Commit (leer = neuester weekly-* Tag von FreeCAD/FreeCAD)"
+        default: ""
+        type: string
+      force:
+        description: "Auch bauen, wenn es dafür schon ein Release gibt"
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-deb-mint
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      repo: ${{ steps.r.outputs.repo }}
+      ref: ${{ steps.r.outputs.ref }}
+      build_tag: ${{ steps.r.outputs.build_tag }}
+      skip: ${{ steps.r.outputs.skip }}
+    steps:
+      - name: Quelle und Tag bestimmen
+        id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_REPO: ${{ inputs.source_repo }}
+          IN_REF: ${{ inputs.ref }}
+          IN_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          REPO="${IN_REPO:-FreeCAD/FreeCAD}"
+          REF="${IN_REF:-}"
+          if [ -z "$REF" ]; then
+            REF=$(git ls-remote --tags --refs "https://github.com/FreeCAD/FreeCAD" 'weekly-*' \
+                  | sed 's|.*refs/tags/||' | sort -V | tail -1)
+            REPO="FreeCAD/FreeCAD"
+          fi
+          [ -n "$REF" ] || { echo "Kein Ref gefunden"; exit 1; }
+
+          if [[ "$REF" == weekly-* ]]; then
+            BUILD_TAG="$REF"
+          else
+            BUILD_TAG="$(echo "$REF" | sed 's/[^a-zA-Z0-9._-]/-/g')-$(date +%Y.%m.%d)"
+          fi
+
+          SKIP=false
+          if [ "${IN_FORCE:-false}" != "true" ] && \
+             gh release view "deb-${BUILD_TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release deb-${BUILD_TAG} existiert bereits -> überspringe."
+            SKIP=true
+          fi
+
+          echo "Quelle: $REPO @ $REF  (Tag: $BUILD_TAG, skip=$SKIP)"
+          {
+            echo "repo=$REPO"
+            echo "ref=$REF"
+            echo "build_tag=$BUILD_TAG"
+            echo "skip=$SKIP"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    env:
+      BUILD_TAG: ${{ needs.resolve.outputs.build_tag }}
+      PKG_NAME: freecad-weekly
+      INSTALL_DIR: /opt/freecad-weekly
+    steps:
+      - name: Platz auf dem Runner schaffen
+        uses: AdityaGarg8/remove-unwanted-software@90e01b21170618765a73370fcc3abbd1684a7793 # v5
+        with:
+          remove-android: 'true'      # ~9 GB
+          remove-cached-tools: 'true' # ~8 GB
+
+      - name: FreeCAD-Quellcode auschecken
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.resolve.outputs.repo }}
+          ref: ${{ needs.resolve.outputs.ref }}
+          fetch-depth: 2
+          submodules: recursive
+          path: freecad
+
+      - name: Werkzeuge installieren
+        run: sudo apt-get update -q && sudo apt-get install -y -q gettext zstd libfuse2t64
+
+      - uses: prefix-dev/setup-pixi@ad1da6449d9e506fd127fd67ab2d054a769f6a94 # v0.11.2
+        with:
+          pixi-version: v0.82.1
+          manifest-path: freecad/pixi.toml
+          cache: false
+          locked: true
+          run-install: false
+
+      - name: FreeCAD bauen (pixi / conda-forge, wie offizielles Weekly)
+        working-directory: freecad
+        run: |
+          set -euo pipefail
+          python3 package/scripts/write_version_info.py ../freecad_version.txt
+          pixi run --locked "bash package/bundle/build.sh"
+
+      - name: Bundle erzeugen (AppDir)
+        working-directory: freecad/package/bundle
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          set -euo pipefail
+          # create_bundle.sh baut nebenbei auch ein AppImage; Upload ist ohne UPLOAD_RELEASE aus.
+          pixi run --locked bash -c "cd linux && bash create_bundle.sh"
+          test -x linux/AppDir/usr/bin/freecad
+          # Platz sparen: Build-Verzeichnis und AppImage werden nicht mehr gebraucht
+          rm -rf ../../build linux/*.AppImage linux/*.zsync
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: .deb bauen
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/freecad"
+          APPDIR="$SRC/package/bundle/linux/AppDir"
+
+          MAJ=$(jq -r .version_major "$SRC/version.json")
+          MIN=$(jq -r .version_minor "$SRC/version.json")
+          PAT=$(jq -r .version_patch "$SRC/version.json")
+          DATE=$(echo "$BUILD_TAG" | grep -oE '[0-9]{4}\.[0-9]{2}\.[0-9]{2}' | tr -d . || true)
+          DATE=${DATE:-$(date +%Y%m%d)}
+          SHA=$(git -C "$SRC" rev-parse --short=8 HEAD)
+          # "~" sorgt dafür, dass ein späteres echtes Release als neuer gilt.
+          VERSION="${MAJ}.${MIN}.${PAT}~weekly${DATE}+git${SHA}"
+          echo "Paketversion: $VERSION"
+
+          ROOT="$RUNNER_TEMP/debroot"
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT$INSTALL_DIR" "$ROOT/usr/bin" "$ROOT/DEBIAN" \
+                   "$ROOT/usr/share/applications" \
+                   "$ROOT/usr/share/icons/hicolor/scalable/apps"
+
+          cp -a "$APPDIR/." "$ROOT$INSTALL_DIR/"
+          chmod 755 "$ROOT$INSTALL_DIR/AppRun"
+
+          # Starter
+          cat > "$ROOT/usr/bin/freecad-weekly" <<EOF
+          #!/bin/sh
+          exec $INSTALL_DIR/AppRun "\$@"
+          EOF
+          cat > "$ROOT/usr/bin/freecadcmd-weekly" <<EOF
+          #!/bin/sh
+          exec $INSTALL_DIR/AppRun freecadcmd "\$@"
+          EOF
+          sed -i 's/^ *//' "$ROOT/usr/bin/freecad-weekly" "$ROOT/usr/bin/freecadcmd-weekly"
+          chmod 755 "$ROOT/usr/bin/"*
+
+          # Icon + Menüeintrag (eigene IDs, damit es neben einem normalen FreeCAD existieren kann)
+          cp "$APPDIR/org.freecad.FreeCAD.svg" \
+             "$ROOT/usr/share/icons/hicolor/scalable/apps/org.freecad.FreeCAD.weekly.svg"
+          DESK="$ROOT/usr/share/applications/org.freecad.FreeCAD.weekly.desktop"
+          cp "$APPDIR/usr/share/applications/org.freecad.FreeCAD.desktop" "$DESK"
+          sed -i -E \
+            -e 's|^Exec=[^ ]*|Exec=freecad-weekly|' \
+            -e 's|^TryExec=.*|TryExec=freecad-weekly|' \
+            -e 's|^Icon=.*|Icon=org.freecad.FreeCAD.weekly|' \
+            -e 's|^(Name(\[[^]]*\])?)=(.*)$|\1=\3 Weekly|' \
+            -e 's|^StartupWMClass=.*||' \
+            "$DESK"
+          cat "$DESK"
+
+          SIZE=$(du -sk --exclude=DEBIAN "$ROOT" | cut -f1)
+          cat > "$ROOT/DEBIAN/control" <<EOF
+          Package: $PKG_NAME
+          Version: $VERSION
+          Section: graphics
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: $SIZE
+          Depends: libc6 (>= 2.35), libgl1, libegl1, libfontconfig1, fontconfig, libx11-6, libx11-xcb1, libxkbcommon0
+          Recommends: xdg-desktop-portal
+          Maintainer: ${{ github.repository_owner }} <noreply@github.com>
+          Homepage: https://www.freecad.org
+          Description: FreeCAD weekly development snapshot ($BUILD_TAG)
+           Selbstständiges FreeCAD-Bundle (Qt6/PySide6, conda-forge), gebaut aus
+           ${{ needs.resolve.outputs.repo }} @ ${{ needs.resolve.outputs.ref }} ($SHA).
+           Installiert nach $INSTALL_DIR, Start mit "freecad-weekly".
+          EOF
+          sed -i 's/^          //' "$ROOT/DEBIAN/control"
+          cat "$ROOT/DEBIAN/control"
+
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+          DEB="$OUT/${PKG_NAME}_${VERSION}_amd64.deb"
+          chmod -R go-w "$ROOT"
+          dpkg-deb --root-owner-group -Zzstd -z19 --build "$ROOT" "$DEB"
+          ls -lh "$OUT"
+          dpkg-deb --info "$DEB"
+          echo "DEB=$DEB" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Paket testweise installieren und starten
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q "$DEB"
+          freecadcmd-weekly --safe-mode --version
+          freecadcmd-weekly --safe-mode --console "import FreeCAD, Part; print(FreeCAD.Version())"
+
+      - name: Als Artefakt hochladen
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freecad-weekly-deb-${{ env.BUILD_TAG }}
+          path: out/*.deb
+          retention-days: 14
+          compression-level: 0
+
+      - name: Release im Fork veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="deb-${BUILD_TAG}"
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" --prerelease \
+              --title "FreeCAD ${BUILD_TAG} (.deb für Linux Mint 22 / Ubuntu 24.04)" \
+              --notes "Gebaut aus ${{ needs.resolve.outputs.repo }} @ ${{ needs.resolve.outputs.ref }}.
+          Installation: \`sudo apt install ./$(basename "$DEB")\` – Start: \`freecad-weekly\`"
+          gh release upload "$TAG" "$DEB" --clobber --repo "${{ github.repository }}"
